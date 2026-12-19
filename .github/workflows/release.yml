@@ -55,7 +55,7 @@ jobs:
           mkdir -p release-artifacts
           PACK_FILE="$(pnpm pack --pack-destination release-artifacts | tail -n 1)"
           TARGET="release-artifacts/yumao-cli-${{ steps.meta.outputs.version }}.tgz"
-          if [[ "${PACK_FILE}" != "${TARGET}" ]]; then
+          if [[ ! "${PACK_FILE}" -ef "${TARGET}" ]]; then
             mv "${PACK_FILE}" "${TARGET}"
           fi
       - uses: actions/upload-artifact@v4
