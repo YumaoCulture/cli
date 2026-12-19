@@ -12,6 +12,7 @@ import { normalizeServerUrl } from '../config/store.js'
 import { deriveToolMeta } from './catalog.js'
 import type { CatalogTool, ToolCatalogSnapshot } from './catalog.js'
 import { ExitCode, YumaoError, mapServerCodeToExitCode } from './errors.js'
+import { CLI_VERSION } from '../version.js'
 
 const EXPIRY_BUFFER_MS = 120_000
 const MAX_RETRYABLE_ATTEMPTS = 3
@@ -145,7 +146,7 @@ export class YumaoMcpClient {
         },
         ...(this.options.fetchImpl ? { fetch: this.options.fetchImpl } : {}),
       })
-      const client = new Client({ name: 'yumao-cli', version: '0.1.0' }, { capabilities: {} })
+      const client = new Client({ name: 'yumao-cli', version: CLI_VERSION }, { capabilities: {} })
       try {
         await client.connect(transport)
         return await run(client)

@@ -18,12 +18,13 @@ import { CatalogCache } from '../mcp/catalog.js'
 import type { CatalogTool, ToolCatalogSnapshot } from '../mcp/catalog.js'
 import { YumaoMcpClient } from '../mcp/client.js'
 import { ExitCode, YumaoError } from '../mcp/errors.js'
+import { CLI_VERSION } from '../version.js'
 import { attachDynamicCommands } from './dynamic-tree.js'
 import { loadAndValidateToolInput } from './input-loader.js'
 import { formatErrorOutput, formatSuccessOutput } from './output.js'
 import { enforceToolSafety, promptHiddenInput } from './safety.js'
 
-export const CLI_VERSION = '0.1.0'
+export { CLI_VERSION }
 
 export interface CliRuntimeDeps {
   paths?: YumaoPaths

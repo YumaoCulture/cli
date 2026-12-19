@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   check:
+    name: Node ${{ matrix.node-version }} 质量检查
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -25,3 +26,41 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+
+  bun-smoke:
+    name: Bun 单文件编译烟测 (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            target: bun-linux-x64
+            outfile: dist/bin/yumao-linux-x64
+          - name: windows-x64
+            os: windows-latest
+            target: bun-windows-x64
+            outfile: dist/bin/yumao-windows-x64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+      - run: pnpm install --frozen-lockfile
+      - name: 使用 Bun 编译单文件可执行程序
+        shell: bash
+        run: |
+          mkdir -p dist/bin
+          VERSION="$(node -p "require('./package.json').version")"
+          bun build ./src/bin.ts \
+            --compile \
+            --target="${{ matrix.target }}" \
+            --define "__YUMAO_VERSION__=\"${VERSION}\"" \
+            --outfile "${{ matrix.outfile }}"
+      - name: 端到端烟测原生二进制
+        shell: bash
+        run: node scripts/smoke-binary.mjs "./${{ matrix.outfile }}"

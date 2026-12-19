@@ -10,7 +10,124 @@ permissions:
   id-token: write
 
 jobs:
-  release:
+  verify-and-pack:
+    name: 校验版本并打包 Node 预构建 .tgz
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 校验附注标签与 package.json 版本一致
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::标签「${TAG}」不符合 SemVer 规范 vMAJOR.MINOR.PATCH。"
+            exit 1
+          fi
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          TAG_TYPE="$(git cat-file -t "refs/tags/${TAG}")"
+          if [[ "${TAG_TYPE}" != "tag" ]]; then
+            echo "::error::标签「${TAG}」必须是附注标签（git tag -a），当前类型为 ${TAG_TYPE}。"
+            exit 1
+          fi
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [[ "v${PKG_VER}" != "${TAG}" ]]; then
+            echo "::error::标签 ${TAG} 与 package.json version (${PKG_VER}) 不一致。"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: 生成预构建 npm tarball
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          PACK_FILE="$(pnpm pack --pack-destination release-artifacts | tail -n 1)"
+          TARGET="release-artifacts/yumao-cli-${{ steps.meta.outputs.version }}.tgz"
+          if [[ "${PACK_FILE}" != "${TARGET}" ]]; then
+            mv "${PACK_FILE}" "${TARGET}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-tgz
+          path: release-artifacts/yumao-cli-*.tgz
+
+  build-binaries:
+    name: 编译独立二进制 (${{ matrix.name }})
+    needs: verify-and-pack
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            primary_target: bun-windows-x64
+            primary_file: yumao-windows-x64.exe
+            extra_target: ''
+            extra_file: ''
+          - name: macos
+            os: macos-latest
+            primary_target: bun-darwin-arm64
+            primary_file: yumao-darwin-arm64
+            extra_target: bun-darwin-x64
+            extra_file: yumao-darwin-x64
+          - name: linux
+            os: ubuntu-latest
+            primary_target: bun-linux-x64
+            primary_file: yumao-linux-x64
+            extra_target: bun-linux-arm64
+            extra_file: yumao-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+      - run: pnpm install --frozen-lockfile
+      - name: 编译原生平台与交叉目标二进制
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-and-pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-binaries
+          bun build ./src/bin.ts \
+            --compile \
+            --target="${{ matrix.primary_target }}" \
+            --define "__YUMAO_VERSION__=\"${VERSION}\"" \
+            --outfile "release-binaries/${{ matrix.primary_file }}"
+          if [[ -n "${{ matrix.extra_target }}" ]]; then
+            bun build ./src/bin.ts \
+              --compile \
+              --target="${{ matrix.extra_target }}" \
+              --define "__YUMAO_VERSION__=\"${VERSION}\"" \
+              --outfile "release-binaries/${{ matrix.extra_file }}"
+          fi
+      - name: 在原生主机实测主平台二进制
+        shell: bash
+        run: node scripts/smoke-binary.mjs "./release-binaries/${{ matrix.primary_file }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-bin-${{ matrix.name }}
+          path: release-binaries/*
+
+  publish:
+    name: 生成校验清单并发布 GitHub Release / npm
+    needs: [verify-and-pack, build-binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,18 +137,39 @@ jobs:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-bundle
+          merge-multiple: true
+      - name: 附带安装脚本并生成 SHA256SUMS.txt 与单文件 .sha256
+        run: |
+          set -euo pipefail
+          cp scripts/install.ps1 release-bundle/install.ps1
+          cp scripts/install.sh release-bundle/install.sh
+          cd release-bundle
+          rm -f SHA256SUMS.txt *.sha256
+          mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          for file in "${FILES[@]}"; do
+            sha256sum "${file}" > "${file}.sha256"
+            cat "${file}.sha256" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
+      - name: 发布 GitHub Release（含全平台独立二进制、.tgz、安装脚本与校验清单）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-and-pack.outputs.tag }}
+        run: |
+          gh release create "${TAG}" release-bundle/* \
+            --verify-tag \
+            --title "${TAG}" \
+            --generate-notes
       - name: Publish to npm (when NPM_TOKEN is configured)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.verify-and-pack.outputs.version }}
         run: |
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            npm publish --access public
+            npm publish "release-bundle/yumao-cli-${VERSION}.tgz" --access public
           else
             echo "NPM_TOKEN not configured; skipping npm publish."
           fi
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes

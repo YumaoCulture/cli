@@ -6,6 +6,7 @@ import { hostname } from 'node:os'
 import { OFFICIAL_CLI_CIMD_URL, normalizeServerUrl } from '../config/store.js'
 import type { StoredCredentials } from '../config/credentials.js'
 import { ExitCode, YumaoError } from '../mcp/errors.js'
+import { CLI_VERSION } from '../version.js'
 
 export interface OAuthProtectedResourceMetadata {
   resource: string
@@ -32,7 +33,7 @@ export interface OAuthTokenResponse {
   scope?: string
 }
 
-export const CLI_USER_AGENT = 'yumao-cli/0.1.0'
+export const CLI_USER_AGENT = `yumao-cli/${CLI_VERSION}`
 
 export function generatePkcePair(): { verifier: string; challenge: string } {
   const verifier = randomBytes(32).toString('base64url')

@@ -1,6 +1,6 @@
 {
   "name": "@yumao/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Official CLI for Yumao Culture (MCP Streamable HTTP + OAuth 2.1)",
   "license": "MIT",
   "type": "module",
@@ -15,7 +15,8 @@
     "yumao": "./dist/bin.js"
   },
   "files": [
-    "dist",
+    "dist/bin.js",
+    "dist/bin.js.map",
     "skills",
     "README.md",
     "LICENSE"
@@ -37,14 +38,16 @@
   ],
   "scripts": {
     "build": "tsup",
+    "build:exe": "bun build ./src/bin.ts --compile --outfile dist/bin/yumao",
     "dev": "node --experimental-strip-types src/bin.ts",
     "type-check": "tsc --noEmit",
     "lint": "eslint .",
-    "format": "prettier --write src/ tests/ skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
-    "format:check": "prettier --check src/ tests/ skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
+    "format": "prettier --write src/ tests/ \"scripts/*.mjs\" skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
+    "format:check": "prettier --check src/ tests/ \"scripts/*.mjs\" skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "pnpm type-check && pnpm lint && pnpm format:check && pnpm test && pnpm build"
+    "smoke:js": "node scripts/smoke-binary.mjs node dist/bin.js",
+    "check": "pnpm type-check && pnpm lint && pnpm format:check && pnpm test && pnpm build && pnpm smoke:js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
