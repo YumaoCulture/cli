@@ -1,0 +1,65 @@
+{
+  "name": "@yumao/cli",
+  "version": "0.1.0",
+  "description": "Official CLI for Yumao Culture (MCP Streamable HTTP + OAuth 2.1)",
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "yumao": "./dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YumaoCulture/cli.git"
+  },
+  "homepage": "https://ym.gumoon.cn",
+  "bugs": {
+    "url": "https://github.com/YumaoCulture/cli/issues"
+  },
+  "keywords": [
+    "yumao",
+    "cli",
+    "mcp",
+    "oauth",
+    "agent"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "node --experimental-strip-types src/bin.ts",
+    "type-check": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write src/ tests/ skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
+    "format:check": "prettier --check src/ tests/ skills/ \"*.{js,ts,json,md,yaml}\" .prettierrc.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "pnpm type-check && pnpm lint && pnpm format:check && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ajv": "^8.20.0",
+    "commander": "^15.1.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "prettier": "^3.10.1",
+    "tsup": "^9.0.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.50.0",
+    "vitest": "^5.1.2"
+  }
+}
