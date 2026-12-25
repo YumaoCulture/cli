@@ -21,6 +21,8 @@ import { ExitCode, YumaoError } from '../mcp/errors.js'
 import { CLI_VERSION } from '../version.js'
 import { attachDynamicCommands } from './dynamic-tree.js'
 import { loadAndValidateToolInput } from './input-loader.js'
+import { runOpsBulkImport } from './ops-import.js'
+import type { BulkImportMode } from './ops-import.js'
 import { formatErrorOutput, formatSuccessOutput } from './output.js'
 import { enforceToolSafety, promptHiddenInput } from './safety.js'
 
@@ -45,6 +47,7 @@ interface GlobalCliOptions {
   dryRun?: boolean
   idempotencyKey?: string
   retry?: boolean
+  allPages?: boolean
   verbose?: boolean
 }
 
@@ -146,6 +149,7 @@ export async function runCli(argv: readonly string[], deps: CliRuntimeDeps = {})
     .option('--dry-run', '仅本地校验参数并预览脱敏后的调用内容，不发送写请求')
     .option('--idempotency-key <key>', '为写操作显式指定幂等键（重试同一次操作时沿用原值）')
     .option('--no-retry', '禁用 10004 并发处理中时的自动沿用原键重试')
+    .option('--all-pages', '对分页只读列表工具自动翻页合并全部结果（复用单条 MCP 会话）')
     .option('--verbose', '向 stderr 输出脱敏调试信息')
     .exitOverride()
     .configureOutput({
@@ -214,6 +218,84 @@ export async function runCli(argv: readonly string[], deps: CliRuntimeDeps = {})
         arguments: args,
       }
       emitResult(preview, preview, outOpts)
+      return
+    }
+
+    if (globalOpts.allPages) {
+      if (!tool.readOnly) {
+        throw new YumaoError(ExitCode.Validation, '--all-pages 仅支持只读分页列表工具。')
+      }
+      const schemaProps =
+        tool.inputSchema.properties && typeof tool.inputSchema.properties === 'object'
+          ? (tool.inputSchema.properties as Record<string, unknown>)
+          : {}
+      if (!('page' in schemaProps)) {
+        throw new YumaoError(
+          ExitCode.Validation,
+          `工具 ${tool.name} 不支持 page 分页参数，无法使用 --all-pages。`,
+        )
+      }
+
+      const startPage =
+        typeof args.page === 'number' && Number.isInteger(args.page) && args.page >= 1
+          ? args.page
+          : 1
+      const maxPages = 500
+      let mergedData: Record<string, unknown> | null = null
+      let activeListKey: 'items' | 'items_compact' | 'items_index' = 'items'
+      const mergedItems: unknown[] = []
+      let pagesFetched = 0
+
+      await mcpClient.withSession(async (session) => {
+        for (let currentPage = startPage; pagesFetched < maxPages; currentPage += 1) {
+          const res = await session.callTool(
+            tool.name,
+            { ...args, page: currentPage },
+            {
+              isWrite: false,
+              retry: globalOpts.retry !== false,
+              verbose: globalOpts.verbose,
+              onDebug: (msg) => writeErr(`[yumao] ${msg}\n`),
+            },
+          )
+          pagesFetched += 1
+          if (mergedData === null) {
+            mergedData = { ...res.data }
+            if (Array.isArray(res.data.items_index) && res.data.items_index.length > 0) {
+              activeListKey = 'items_index'
+            } else if (Array.isArray(res.data.items_compact) && res.data.items_compact.length > 0) {
+              activeListKey = 'items_compact'
+            } else {
+              activeListKey = 'items'
+            }
+          }
+
+          const pageSlice = Array.isArray(res.data[activeListKey])
+            ? (res.data[activeListKey] as unknown[])
+            : []
+          mergedItems.push(...pageSlice)
+
+          const total = typeof res.data.total === 'number' ? res.data.total : null
+          const perPage = typeof res.data.per_page === 'number' ? res.data.per_page : null
+          if (pageSlice.length === 0) break
+          if (
+            total !== null &&
+            (startPage - 1) * (perPage ?? pageSlice.length) + mergedItems.length >= total
+          ) {
+            break
+          }
+          if (perPage !== null && pageSlice.length < perPage) break
+        }
+      })
+
+      const finalData: Record<string, unknown> = {
+        ...(mergedData ?? {}),
+        [activeListKey]: mergedItems,
+        page: startPage,
+        per_page: mergedItems.length,
+        pages_fetched: pagesFetched,
+      }
+      emitResult(finalData, finalData, outOpts)
       return
     }
 
@@ -748,6 +830,85 @@ export async function runCli(argv: readonly string[], deps: CliRuntimeDeps = {})
       const topNames = program.commands.map((c) => c.name())
       writeOut(generateCompletionScript(shell, topNames))
     })
+
+  // ==================== ops import（大批量结构化导入数据面，ADR-039） ====================
+  const opsBuiltinCmd = program.command('ops').description('模块 ops 业务命令')
+  opsBuiltinCmd
+    .command('import <file>')
+    .description(
+      '大批量流式分片导入本地 JSON 文件（自动复用单条 MCP 会话、自动归组导入作业、自动计算控制合计并支持断点续传）',
+    )
+    .option('--org-unit-id <id>', '目标录入组织节点 ID（整数）')
+    .option('--mode <mode>', '写入模式：create | patch | upsert（默认 upsert）', 'upsert')
+    .option('--chunk-size <n>', '每片最大记录数（1–500，默认 300）', '300')
+    .option('--title <text>', '导入作业标题（默认取文件名与日期）')
+    .option('--match-by <strategy>', 'upsert 匹配策略：room_id | room_id_or_started_at')
+    .option('--on-pending <policy>', 'upsert 遇在途待确认记录策略：fail | skip')
+    .option('--include-daily', '若文件包含 daily_snapshots，一并自动分片提交自然日快照')
+    .option('--no-job', '不创建导入作业容器，直接逐片提交')
+    .option('--resume <stateFile>', '断点续传状态文件路径（失败重试沿用原幂等键并跳过已完成分片）')
+    .action(
+      async (
+        filePath: string,
+        opts: {
+          orgUnitId?: string
+          mode?: string
+          chunkSize?: string
+          title?: string
+          matchBy?: string
+          onPending?: string
+          includeDaily?: boolean
+          job?: boolean
+          resume?: string
+        },
+      ) => {
+        const { globalOpts, outOpts, mcpClient } = await getContext()
+        const rawMode = (opts.mode ?? 'upsert').trim()
+        if (rawMode !== 'create' && rawMode !== 'patch' && rawMode !== 'upsert') {
+          throw new YumaoError(
+            ExitCode.Validation,
+            `不支持的 --mode：${rawMode}（仅支持 create、patch、upsert）。`,
+          )
+        }
+        const orgUnitId =
+          opts.orgUnitId !== undefined && /^\d+$/.test(opts.orgUnitId.trim())
+            ? Number(opts.orgUnitId.trim())
+            : undefined
+        if (opts.orgUnitId !== undefined && orgUnitId === undefined) {
+          throw new YumaoError(ExitCode.Validation, '--org-unit-id 必须为正整数。')
+        }
+        const chunkSize = Number(opts.chunkSize ?? '300')
+        const matchBy = opts.matchBy?.trim()
+        if (matchBy !== undefined && matchBy !== 'room_id' && matchBy !== 'room_id_or_started_at') {
+          throw new YumaoError(
+            ExitCode.Validation,
+            '--match-by 仅支持 room_id 或 room_id_or_started_at。',
+          )
+        }
+        const onPending = opts.onPending?.trim()
+        if (onPending !== undefined && onPending !== 'fail' && onPending !== 'skip') {
+          throw new YumaoError(ExitCode.Validation, '--on-pending 仅支持 fail 或 skip。')
+        }
+
+        const summary = await runOpsBulkImport(mcpClient, {
+          filePath,
+          orgUnitId,
+          mode: rawMode as BulkImportMode,
+          chunkSize,
+          title: opts.title,
+          matchBy,
+          onPending,
+          includeDaily: Boolean(opts.includeDaily),
+          useJob: opts.job !== false,
+          dryRun: Boolean(globalOpts.dryRun),
+          resumeFile: opts.resume,
+          retry: globalOpts.retry !== false,
+          verbose: globalOpts.verbose,
+          onProgress: (line) => writeErr(`[yumao ops import] ${line}\n`),
+        })
+        emitResult(summary, summary, outOpts)
+      },
+    )
 
   // ==================== 动态业务命令树 ====================
   if (cachedCatalog && cachedCatalog.tools.length > 0) {

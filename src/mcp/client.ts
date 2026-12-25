@@ -84,6 +84,14 @@ function parseToolErrorText(text: string): {
   return { message: text || '工具调用失败。' }
 }
 
+export interface YumaoMcpSession {
+  callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    options: CallToolOptions,
+  ): Promise<CallToolResult>
+}
+
 export class YumaoMcpClient {
   private readonly serverUrl: string
 
@@ -133,26 +141,47 @@ export class YumaoMcpClient {
     })
   }
 
+  private async openConnection(forceRefresh: boolean): Promise<{
+    client: Client
+    transport: StreamableHTTPClientTransport
+  }> {
+    const creds = await this.ensureValidCredentials(forceRefresh)
+    const mcpEndpoint = new URL(`${this.serverUrl}/mcp`)
+    const transport = new StreamableHTTPClientTransport(mcpEndpoint, {
+      requestInit: {
+        headers: {
+          Authorization: `${creds.tokenType || 'Bearer'} ${creds.accessToken}`,
+          'User-Agent': CLI_USER_AGENT,
+        },
+      },
+      ...(this.options.fetchImpl ? { fetch: this.options.fetchImpl } : {}),
+    })
+    const client = new Client({ name: 'yumao-cli', version: CLI_VERSION }, { capabilities: {} })
+    try {
+      await client.connect(transport)
+      return { client, transport }
+    } catch (error) {
+      await client.close().catch(() => undefined)
+      await transport.close().catch(() => undefined)
+      throw error
+    }
+  }
+
+  private async closeConnection(
+    conn: { client: Client; transport: StreamableHTTPClientTransport } | null,
+  ): Promise<void> {
+    if (!conn) return
+    await conn.client.close().catch(() => undefined)
+    await conn.transport.close().catch(() => undefined)
+  }
+
   private async withConnectedClient<T>(run: (client: Client) => Promise<T>): Promise<T> {
     const attempt = async (forceRefresh: boolean): Promise<T> => {
-      const creds = await this.ensureValidCredentials(forceRefresh)
-      const mcpEndpoint = new URL(`${this.serverUrl}/mcp`)
-      const transport = new StreamableHTTPClientTransport(mcpEndpoint, {
-        requestInit: {
-          headers: {
-            Authorization: `${creds.tokenType || 'Bearer'} ${creds.accessToken}`,
-            'User-Agent': CLI_USER_AGENT,
-          },
-        },
-        ...(this.options.fetchImpl ? { fetch: this.options.fetchImpl } : {}),
-      })
-      const client = new Client({ name: 'yumao-cli', version: CLI_VERSION }, { capabilities: {} })
+      const conn = await this.openConnection(forceRefresh)
       try {
-        await client.connect(transport)
-        return await run(client)
+        return await run(conn.client)
       } finally {
-        await client.close().catch(() => undefined)
-        await transport.close().catch(() => undefined)
+        await this.closeConnection(conn)
       }
     }
 
@@ -177,6 +206,64 @@ export class YumaoMcpClient {
       }
       const message = error instanceof Error ? error.message : String(error)
       throw new YumaoError(ExitCode.General, `连接娱猫服务失败：${message}`, { cause: error })
+    }
+  }
+
+  /**
+   * 复用单条 MCP Streamable HTTP 会话连续执行多次工具调用（避免每次 tools/call 重复 initialize 握手）；
+   * 若长批任务中途 OAuth 访问令牌过期（401），自动刷新凭证并无感重连。
+   */
+  async withSession<T>(run: (session: YumaoMcpSession) => Promise<T>): Promise<T> {
+    let conn: { client: Client; transport: StreamableHTTPClientTransport } | null = null
+
+    const getConn = async (forceRefresh = false): Promise<Client> => {
+      if (conn && !forceRefresh) {
+        return conn.client
+      }
+      await this.closeConnection(conn)
+      conn = null
+      conn = await this.openConnection(forceRefresh)
+      return conn.client
+    }
+
+    const invokeOnSession = async (
+      toolName: string,
+      payloadArgs: Record<string, unknown>,
+    ): Promise<unknown> => {
+      try {
+        const client = await getConn(false)
+        return await client.callTool({ name: toolName, arguments: payloadArgs })
+      } catch (error) {
+        if (isUnauthorizedError(error)) {
+          const current = await this.options.credentials.get(this.options.profile, this.serverUrl)
+          if (current?.authType === 'oauth' && current.refreshToken) {
+            const client = await getConn(true)
+            return await client.callTool({ name: toolName, arguments: payloadArgs })
+          }
+          throw new YumaoError(
+            ExitCode.AuthError,
+            '登录已过期或已被撤回，请重新执行 yumao auth login。',
+            { cause: error },
+          )
+        }
+        if (error instanceof YumaoError) {
+          throw error
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        throw new YumaoError(ExitCode.General, `连接娱猫服务失败：${message}`, { cause: error })
+      }
+    }
+
+    const session: YumaoMcpSession = {
+      callTool: (toolName, args, options) =>
+        this.executeToolCall(toolName, args, options, invokeOnSession),
+    }
+
+    try {
+      return await run(session)
+    } finally {
+      await this.closeConnection(conn)
+      conn = null
     }
   }
 
@@ -232,6 +319,15 @@ export class YumaoMcpClient {
     args: Record<string, unknown>,
     options: CallToolOptions,
   ): Promise<CallToolResult> {
+    return this.withSession((session) => session.callTool(toolName, args, options))
+  }
+
+  private async executeToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+    options: CallToolOptions,
+    invoke: (name: string, payloadArgs: Record<string, unknown>) => Promise<unknown>,
+  ): Promise<CallToolResult> {
     const idempotencyKey = options.isWrite
       ? options.idempotencyKey?.trim() || randomUUID()
       : undefined
@@ -242,9 +338,7 @@ export class YumaoMcpClient {
     const maxAttempts = options.retry === false ? 1 : MAX_RETRYABLE_ATTEMPTS
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const rawResult = await this.withConnectedClient(async (client) => {
-        return client.callTool({ name: toolName, arguments: payloadArgs })
-      })
+      const rawResult = await invoke(toolName, payloadArgs)
 
       const resultObj = rawResult as {
         isError?: boolean

@@ -63,6 +63,7 @@ export function registerToolActionCommand(
     'dry-run',
     'idempotency-key',
     'no-retry',
+    'all-pages',
     'verbose',
     'help',
     'version',
@@ -115,6 +116,11 @@ export function attachDynamicCommands(
   const getOrCreateModule = (moduleName: string): Command => {
     const found = moduleCommands.get(moduleName)
     if (found) return found
+    const existing = program.commands.find((c) => c.name() === moduleName)
+    if (existing) {
+      moduleCommands.set(moduleName, existing)
+      return existing
+    }
     const cmd = program.command(moduleName).description(`模块 ${moduleName} 业务命令`)
     moduleCommands.set(moduleName, cmd)
     return cmd

@@ -29,7 +29,7 @@ curl -fsSL https://ym.gumoon.cn/cli/install.sh | sh
 前往 [GitHub Releases](https://github.com/YumaoCulture/cli/releases) 直接下载对应平台单文件（如 `yumao-windows-x64.exe`、`yumao-darwin-arm64`、`yumao-linux-x64`），或在已安装 Node.js `>= 22` 的环境中直接通过直链安装预构建包：
 
 ```bash
-npm install -g https://github.com/YumaoCulture/cli/releases/latest/download/yumao-cli-0.2.0.tgz
+npm install -g https://github.com/YumaoCulture/cli/releases/latest/download/yumao-cli-0.3.0.tgz
 ```
 
 ## 快速开始
@@ -77,9 +77,12 @@ yumao streamer list --status active
 yumao pending list --box to-confirm
 yumao ops fields --json
 
-# 大批量 JSON 文件提交（自动生成幂等键，支持本地预检 --dry-run）
-yumao ops record submit --input-file batch.json --dry-run
-yumao ops record submit --input-file batch.json --json
+# 大批量 JSON 文件提交（自动分片、复用单条 MCP 会话、自动归组作业与计算控制合计，支持断点续传）
+yumao ops import backfill.json --org-unit-id 12 --mode upsert --include-daily --dry-run
+yumao ops import backfill.json --org-unit-id 12 --mode upsert --include-daily --resume .import-state.json --json
+
+# 分页列表自动翻页拉取全部结果
+yumao streamer list --status active --per-page 100 --all-pages --json
 
 # 任意 MCP 工具名底层直调逃生舱
 yumao call core_session_detail --json
