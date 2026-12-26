@@ -839,7 +839,7 @@ export async function runCli(argv: readonly string[], deps: CliRuntimeDeps = {})
       '大批量流式分片导入本地 JSON 文件（自动复用单条 MCP 会话、自动归组导入作业、自动计算控制合计并支持断点续传）',
     )
     .option('--org-unit-id <id>', '目标录入组织节点 ID（整数）')
-    .option('--mode <mode>', '写入模式：create | patch | upsert（默认 upsert）', 'upsert')
+    .option('--mode <mode>', '写入模式：create | patch | upsert | mixed（默认 upsert）', 'upsert')
     .option('--chunk-size <n>', '每片最大记录数（1–500，默认 300）', '300')
     .option('--title <text>', '导入作业标题（默认取文件名与日期）')
     .option('--match-by <strategy>', 'upsert 匹配策略：room_id | room_id_or_started_at')
@@ -864,10 +864,15 @@ export async function runCli(argv: readonly string[], deps: CliRuntimeDeps = {})
       ) => {
         const { globalOpts, outOpts, mcpClient } = await getContext()
         const rawMode = (opts.mode ?? 'upsert').trim()
-        if (rawMode !== 'create' && rawMode !== 'patch' && rawMode !== 'upsert') {
+        if (
+          rawMode !== 'create' &&
+          rawMode !== 'patch' &&
+          rawMode !== 'upsert' &&
+          rawMode !== 'mixed'
+        ) {
           throw new YumaoError(
             ExitCode.Validation,
-            `不支持的 --mode：${rawMode}（仅支持 create、patch、upsert）。`,
+            `不支持的 --mode：${rawMode}（仅支持 create、patch、upsert、mixed）。`,
           )
         }
         const orgUnitId =
