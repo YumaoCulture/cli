@@ -538,4 +538,407 @@ describe('yumao ops import', () => {
       await new Promise<void>((r) => server.close(() => r()))
     }
   })
+
+  it('supports --mode mixed with explicit { updates, creates } and auto-partitioned records under ONE import job with deterministic resume', async () => {
+    let initCount = 0
+    let failFirstCreateOnce = true
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = []
+
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST' })
+        res.end()
+        return
+      }
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = (raw ? JSON.parse(raw) : {}) as {
+        id?: number
+        method?: string
+        params?: { name: string; arguments: Record<string, unknown> }
+      }
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202)
+        res.end()
+        return
+      }
+      if (body.method === 'initialize') {
+        initCount += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'yumao-backend', version: 'v0.20.0-test' },
+            },
+          }),
+        )
+        return
+      }
+      if (body.method === 'tools/call' && body.params) {
+        const { name, arguments: toolArgs } = body.params
+        calls.push({ name, args: toolArgs })
+
+        if (name === 'ops_import_job_create') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: false,
+                structuredContent: {
+                  id: 99,
+                  group_key: 'ops:import-job:99',
+                  action: toolArgs.action,
+                  status: 'open',
+                },
+                content: [{ type: 'text', text: '{}' }],
+              },
+            }),
+          )
+          return
+        }
+        if (name === 'ops_record_update') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: false,
+                structuredContent: {
+                  id: 700 + calls.filter((c) => c.name === 'ops_record_update').length,
+                  action: 'update',
+                  record_count: (toolArgs.records as unknown[]).length,
+                },
+                content: [{ type: 'text', text: '{}' }],
+              },
+            }),
+          )
+          return
+        }
+        if (name === 'ops_record_submit') {
+          if (failFirstCreateOnce) {
+            failFirstCreateOnce = false
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        code: 10000,
+                        message: '模拟新建分片瞬断',
+                        data: {},
+                        request_id: 'req-mixed-fail',
+                      }),
+                    },
+                  ],
+                },
+              }),
+            )
+            return
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: false,
+                structuredContent: {
+                  id: 800 + calls.filter((c) => c.name === 'ops_record_submit').length,
+                  action: 'create',
+                  record_count: (toolArgs.records as unknown[]).length,
+                },
+                content: [{ type: 'text', text: '{}' }],
+              },
+            }),
+          )
+          return
+        }
+        if (name === 'ops_import_job_submit') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                isError: false,
+                structuredContent: {
+                  id: 99,
+                  group_key: 'ops:import-job:99',
+                  status: 'sealed',
+                  group_digest: 'b'.repeat(64),
+                  shard_count: 3,
+                  total_records: 5,
+                },
+                content: [{ type: 'text', text: '{}' }],
+              },
+            }),
+          )
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address() as AddressInfo
+    const baseUrl = `http://127.0.0.1:${port}`
+
+    try {
+      await setupAuthAndCatalog(baseUrl)
+      const mixedFile = join(tempRoot, 'mixed-explicit.json')
+      const resumeFile = join(tempRoot, 'mixed-resume.json')
+      await writeFile(
+        mixedFile,
+        JSON.stringify({
+          updates: [
+            {
+              id: 1001,
+              platform: 'douyin',
+              started_at: '2026-12-01T10:00:00+08:00',
+              ended_at: '2026-12-01T12:00:00+08:00',
+              gift_points: 1000,
+              pcu: 50,
+            },
+            {
+              id: 1002,
+              platform: 'douyin',
+              started_at: '2026-12-02T10:00:00+08:00',
+              ended_at: '2026-12-02T11:00:00+08:00',
+              gift_points: 2000,
+              pcu: 60,
+            },
+            {
+              id: 1003,
+              platform: 'douyin',
+              started_at: '2026-12-03T10:00:00+08:00',
+              ended_at: '2026-12-03T11:00:00+08:00',
+              gift_points: 3000,
+              pcu: 70,
+            },
+          ],
+          creates: [
+            {
+              platform: 'douyin',
+              streamer_id: 10,
+              started_at: '2026-12-04T10:00:00+08:00',
+              ended_at: '2026-12-04T12:00:00+08:00',
+              acu: 20,
+              gift_points: 4000,
+            },
+            {
+              platform: 'douyin',
+              streamer_id: 11,
+              started_at: '2026-12-05T10:00:00+08:00',
+              ended_at: '2026-12-05T11:00:00+08:00',
+              acu: 30,
+              gift_points: 5000,
+            },
+          ],
+        }),
+        'utf8',
+      )
+
+      // 1. Passing updates/creates without --mode mixed must fail validation cleanly
+      const wrongModeCode = await runCli(
+        ['--server', baseUrl, '--json', 'ops', 'import', mixedFile, '--org-unit-id', '12'],
+        { paths, stdout: () => {}, stderr: () => {}, isTty: false },
+      )
+      expect(wrongModeCode).toBe(ExitCode.Validation)
+
+      // 2. Dry-run reports mixed shard breakdown with zero network calls
+      let dryOut = ''
+      const dryCode = await runCli(
+        [
+          '--server',
+          baseUrl,
+          '--json',
+          '--dry-run',
+          'ops',
+          'import',
+          mixedFile,
+          '--org-unit-id',
+          '12',
+          '--mode',
+          'mixed',
+          '--chunk-size',
+          '2',
+        ],
+        { paths, stdout: (s) => (dryOut += s), stderr: () => {}, isTty: false },
+      )
+      expect(dryCode).toBe(ExitCode.Ok)
+      expect(initCount).toBe(0)
+      const drySummary = JSON.parse(dryOut) as {
+        mode: string
+        records_total: number
+        record_shards_total: number
+        update_records_total: number
+        create_records_total: number
+        update_shards_total: number
+        create_shards_total: number
+        expected_record_totals: { record_count: number; duration_minutes: number }
+      }
+      expect(drySummary.mode).toBe('mixed')
+      expect(drySummary.records_total).toBe(5)
+      expect(drySummary.record_shards_total).toBe(3)
+      expect(drySummary.update_records_total).toBe(3)
+      expect(drySummary.create_records_total).toBe(2)
+      expect(drySummary.update_shards_total).toBe(2)
+      expect(drySummary.create_shards_total).toBe(1)
+      expect(drySummary.expected_record_totals.record_count).toBe(5)
+      expect(drySummary.expected_record_totals.duration_minutes).toBe(420)
+
+      // 3. First real run completes 2 patch shards, fails on create shard, saves checkpoint
+      const run1Code = await runCli(
+        [
+          '--server',
+          baseUrl,
+          '--json',
+          'ops',
+          'import',
+          mixedFile,
+          '--org-unit-id',
+          '12',
+          '--mode',
+          'mixed',
+          '--chunk-size',
+          '2',
+          '--resume',
+          resumeFile,
+          '--title',
+          '混合补录作业',
+        ],
+        { paths, stdout: () => {}, stderr: () => {}, isTty: false },
+      )
+      expect(run1Code).toBe(ExitCode.ServerError)
+      const checkpoint = JSON.parse(await readFile(resumeFile, 'utf8')) as {
+        job_id: number
+        mode: string
+        record_shards: Array<{ kind: string; status: string; idempotency_key: string }>
+      }
+      expect(checkpoint.job_id).toBe(99)
+      expect(checkpoint.mode).toBe('mixed')
+      expect(checkpoint.record_shards.map((s) => `${s.kind}:${s.status}`)).toEqual([
+        'patch:done',
+        'patch:done',
+        'create:pending',
+      ])
+      const createKeyBefore = checkpoint.record_shards[2]?.idempotency_key
+
+      // 4. Resume skips both patch shards, retries create shard with IDENTICAL idempotency_key, seals ONE job
+      let run2Out = ''
+      let run2Err = ''
+      const run2Code = await runCli(
+        [
+          '--server',
+          baseUrl,
+          '--json',
+          'ops',
+          'import',
+          mixedFile,
+          '--org-unit-id',
+          '12',
+          '--mode',
+          'mixed',
+          '--chunk-size',
+          '2',
+          '--resume',
+          resumeFile,
+          '--title',
+          '混合补录作业',
+        ],
+        { paths, stdout: (s) => (run2Out += s), stderr: (s) => (run2Err += s), isTty: false },
+      )
+      expect(run2Code, run2Err).toBe(ExitCode.Ok)
+      expect(initCount).toBe(2)
+
+      const summary = JSON.parse(run2Out) as {
+        import_job: { id: number; status: string }
+        record_batches: unknown[]
+      }
+      expect(summary.import_job.id).toBe(99)
+      expect(summary.import_job.status).toBe('sealed')
+      expect(summary.record_batches).toHaveLength(3)
+
+      const jobCreateCall = calls.find((c) => c.name === 'ops_import_job_create')
+      expect(jobCreateCall?.args.action).toBe('mixed')
+      expect(
+        (jobCreateCall?.args.expected_totals as { record_count: number; duration_minutes: number })
+          ?.record_count,
+      ).toBe(5)
+
+      const updateCalls = calls.filter((c) => c.name === 'ops_record_update')
+      expect(updateCalls).toHaveLength(2)
+      expect(updateCalls[0]?.args.update_mode).toBe('patch')
+      expect(updateCalls[0]?.args.import_job_id).toBe(99)
+
+      const createCalls = calls.filter((c) => c.name === 'ops_record_submit')
+      expect(createCalls).toHaveLength(2) // fail once + retry once
+      expect(createCalls[0]?.args.idempotency_key).toBe(createKeyBefore)
+      expect(createCalls[1]?.args.idempotency_key).toBe(createKeyBefore)
+      expect(createCalls[1]?.args.import_job_id).toBe(99)
+
+      // 5. Auto-partitioned single `records` array works in --mode mixed dry-run
+      const singleListFile = join(tempRoot, 'mixed-single-array.json')
+      await writeFile(
+        singleListFile,
+        JSON.stringify({
+          records: [
+            { id: 2001, pcu: 88 },
+            {
+              id: null,
+              platform: 'douyin',
+              streamer_id: 1,
+              started_at: '2026-12-06T10:00:00+08:00',
+              ended_at: '2026-12-06T11:00:00+08:00',
+              acu: 10,
+              gift_points: 100,
+            },
+          ],
+        }),
+        'utf8',
+      )
+      let autoDryOut = ''
+      const autoDryCode = await runCli(
+        [
+          '--server',
+          baseUrl,
+          '--json',
+          '--dry-run',
+          'ops',
+          'import',
+          singleListFile,
+          '--org-unit-id',
+          '12',
+          '--mode',
+          'mixed',
+        ],
+        { paths, stdout: (s) => (autoDryOut += s), stderr: () => {}, isTty: false },
+      )
+      expect(autoDryCode).toBe(ExitCode.Ok)
+      const autoDry = JSON.parse(autoDryOut) as {
+        update_records_total: number
+        create_records_total: number
+        expected_record_totals: { record_count: number }
+      }
+      expect(autoDry.update_records_total).toBe(1)
+      expect(autoDry.create_records_total).toBe(1)
+      expect(autoDry.expected_record_totals).toEqual({ record_count: 2 })
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  })
 })

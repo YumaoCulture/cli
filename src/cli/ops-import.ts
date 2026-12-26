@@ -4,7 +4,14 @@ import { basename, dirname } from 'node:path'
 import type { YumaoMcpClient, YumaoMcpSession } from '../mcp/client.js'
 import { ExitCode, YumaoError } from '../mcp/errors.js'
 
-export type BulkImportMode = 'create' | 'patch' | 'upsert'
+export type BulkImportMode = 'create' | 'patch' | 'upsert' | 'mixed'
+
+type ShardActionKind = 'create' | 'patch' | 'upsert'
+
+interface PlannedRecordShard {
+  kind: ShardActionKind
+  rows: Record<string, unknown>[]
+}
 
 export interface OpsImportOptions {
   filePath: string
@@ -25,6 +32,7 @@ export interface OpsImportOptions {
 
 interface ShardCheckpoint {
   index: number
+  kind?: ShardActionKind
   count: number
   idempotency_key: string
   status: 'pending' | 'done'
@@ -78,6 +86,10 @@ export interface OpsImportSummary {
   chunk_size: number
   records_total: number
   record_shards_total: number
+  update_records_total?: number
+  create_records_total?: number
+  update_shards_total?: number
+  create_shards_total?: number
   daily_snapshots_total: number
   daily_shards_total: number
   expected_record_totals: RecordControlTotals | null
@@ -265,11 +277,77 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
   return chunks
 }
 
+function parsePositiveIntId(value: unknown): number | null {
+  const parsed = toFiniteInt(value)
+  return parsed !== null && parsed > 0 ? parsed : null
+}
+
+function stripNullId(row: Record<string, unknown>): Record<string, unknown> {
+  if (!('id' in row)) return row
+  const rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(row)) {
+    if (key !== 'id') rest[key] = value
+  }
+  return rest
+}
+
+function validateUpdateRows(rows: readonly Record<string, unknown>[], fieldName: string): void {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!
+    if (parsePositiveIntId(row.id) === null) {
+      throw new YumaoError(
+        ExitCode.Validation,
+        `${fieldName}[${i}] 缺少有效的正整数 id（更新行必须提供目标记录 id）。`,
+      )
+    }
+  }
+}
+
+function normalizeCreateRows(
+  rows: readonly Record<string, unknown>[],
+  fieldName: string,
+): Record<string, unknown>[] {
+  return rows.map((row, index) => {
+    if (row.id !== undefined && row.id !== null) {
+      throw new YumaoError(
+        ExitCode.Validation,
+        `${fieldName}[${index}] 不应包含 id 字段（新建行禁止携带 id，请放入 updates）。`,
+      )
+    }
+    return stripNullId(row)
+  })
+}
+
+function partitionMixedRecords(rows: readonly Record<string, unknown>[]): {
+  updates: Record<string, unknown>[]
+  creates: Record<string, unknown>[]
+} {
+  const updates: Record<string, unknown>[] = []
+  const creates: Record<string, unknown>[] = []
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!
+    if (row.id === undefined || row.id === null) {
+      creates.push(stripNullId(row))
+    } else if (parsePositiveIntId(row.id) !== null) {
+      updates.push(row)
+    } else {
+      throw new YumaoError(
+        ExitCode.Validation,
+        `records[${i}].id 必须为正整数（或省略以表示新建行）。`,
+      )
+    }
+  }
+  return { updates, creates }
+}
+
 function parseImportFilePayload(
   rawText: string,
   filePath: string,
+  mode: BulkImportMode,
 ): {
   records: Record<string, unknown>[]
+  updates: Record<string, unknown>[]
+  creates: Record<string, unknown>[]
   dailySnapshots: Record<string, unknown>[]
 } {
   let parsed: unknown
@@ -285,30 +363,82 @@ function parseImportFilePayload(
     if (records.length !== parsed.length) {
       throw new YumaoError(ExitCode.Validation, 'JSON 数组中每一项都必须是对象。')
     }
-    return { records, dailySnapshots: [] }
+    if (mode === 'mixed') {
+      const { updates, creates } = partitionMixedRecords(records)
+      return { records: [], updates, creates, dailySnapshots: [] }
+    }
+    return { records, updates: [], creates: [], dailySnapshots: [] }
   }
 
   if (!isPlainObject(parsed)) {
     throw new YumaoError(
       ExitCode.Validation,
-      '导入文件必须是 JSON 数组，或包含 records / daily_snapshots 数组的对象。',
+      '导入文件必须是 JSON 数组，或包含 records / updates / creates / daily_snapshots 数组的对象。',
+    )
+  }
+
+  const hasExplicitMixed = parsed.updates !== undefined || parsed.creates !== undefined
+  if (hasExplicitMixed && mode !== 'mixed') {
+    throw new YumaoError(
+      ExitCode.Validation,
+      '导入文件包含 updates / creates 分区，请显式指定 --mode mixed。',
     )
   }
 
   const rawRecords = Array.isArray(parsed.records) ? parsed.records : []
+  if (parsed.records !== undefined && !Array.isArray(parsed.records)) {
+    throw new YumaoError(ExitCode.Validation, 'records 字段必须是数组。')
+  }
+  const rawUpdates = parsed.updates === undefined ? [] : parsed.updates
+  const rawCreates = parsed.creates === undefined ? [] : parsed.creates
+  if (!Array.isArray(rawUpdates) || !Array.isArray(rawCreates)) {
+    throw new YumaoError(ExitCode.Validation, 'updates 与 creates 字段必须是数组。')
+  }
+
+  if (hasExplicitMixed && rawRecords.length > 0) {
+    throw new YumaoError(
+      ExitCode.Validation,
+      '--mode mixed 文件不能同时包含非空 records 与 updates/creates，请二选一。',
+    )
+  }
+
+  const records = rawRecords.filter(isPlainObject)
+  const updatesRaw = rawUpdates.filter(isPlainObject)
+  const createsRaw = rawCreates.filter(isPlainObject)
+  if (
+    records.length !== rawRecords.length ||
+    updatesRaw.length !== rawUpdates.length ||
+    createsRaw.length !== rawCreates.length
+  ) {
+    throw new YumaoError(
+      ExitCode.Validation,
+      'records、updates 与 creates 数组中每项都必须是对象。',
+    )
+  }
+
+  const hasAnyRecordInput = records.length > 0 || updatesRaw.length > 0 || createsRaw.length > 0
   const rawDaily = Array.isArray(parsed.daily_snapshots)
     ? parsed.daily_snapshots
-    : Array.isArray(parsed.items) && rawRecords.length === 0
+    : Array.isArray(parsed.items) && !hasAnyRecordInput
       ? parsed.items
       : []
 
-  const records = rawRecords.filter(isPlainObject)
   const dailySnapshots = rawDaily.filter(isPlainObject)
-  if (records.length !== rawRecords.length || dailySnapshots.length !== rawDaily.length) {
-    throw new YumaoError(ExitCode.Validation, 'records 与 daily_snapshots 数组中每项都必须是对象。')
+  if (dailySnapshots.length !== rawDaily.length) {
+    throw new YumaoError(ExitCode.Validation, 'daily_snapshots 数组中每项都必须是对象。')
   }
 
-  return { records, dailySnapshots }
+  if (mode === 'mixed') {
+    if (hasExplicitMixed) {
+      validateUpdateRows(updatesRaw, 'updates')
+      const creates = normalizeCreateRows(createsRaw, 'creates')
+      return { records: [], updates: updatesRaw, creates, dailySnapshots }
+    }
+    const { updates, creates } = partitionMixedRecords(records)
+    return { records: [], updates, creates, dailySnapshots }
+  }
+
+  return { records, updates: [], creates: [], dailySnapshots }
 }
 
 async function loadResumeState(filePath: string): Promise<ResumeState | null> {
@@ -354,34 +484,75 @@ export async function runOpsBulkImport(
     throw new YumaoError(ExitCode.Validation, `读取导入文件失败（${options.filePath}）：${message}`)
   }
 
-  const { records, dailySnapshots } = parseImportFilePayload(rawText, options.filePath)
+  const { records, updates, creates, dailySnapshots } = parseImportFilePayload(
+    rawText,
+    options.filePath,
+    options.mode,
+  )
   const dailyToSubmit = options.includeDaily ? dailySnapshots : []
 
-  if (records.length === 0 && dailyToSubmit.length === 0) {
+  let plannedShards: PlannedRecordShard[]
+  let allRecordRows: Record<string, unknown>[]
+  let updateShardsTotal = 0
+  let createShardsTotal = 0
+
+  if (options.mode === 'mixed') {
+    const updateChunks = chunkArray(updates, chunkSize)
+    const createChunks = chunkArray(creates, chunkSize)
+    updateShardsTotal = updateChunks.length
+    createShardsTotal = createChunks.length
+    plannedShards = [
+      ...updateChunks.map((rows): PlannedRecordShard => ({ kind: 'patch', rows })),
+      ...createChunks.map((rows): PlannedRecordShard => ({ kind: 'create', rows })),
+    ]
+    allRecordRows = [...updates, ...creates]
+  } else {
+    const modeKind: ShardActionKind = options.mode
+    plannedShards = chunkArray(records, chunkSize).map((rows): PlannedRecordShard => ({
+      kind: modeKind,
+      rows,
+    }))
+    allRecordRows = records
+  }
+
+  if (allRecordRows.length === 0 && dailyToSubmit.length === 0) {
     throw new YumaoError(
       ExitCode.Validation,
       options.includeDaily
-        ? '文件中未找到可导入的 records 或 daily_snapshots 数据。'
-        : '文件中 records 数组为空（若仅需导入自然日快照，请追加 --include-daily）。',
+        ? '文件中未找到可导入的记录或 daily_snapshots 数据。'
+        : options.mode === 'mixed'
+          ? '文件中 updates、creates 与 records 均为空（若仅需导入自然日快照，请追加 --include-daily）。'
+          : '文件中 records 数组为空（若仅需导入自然日快照，请追加 --include-daily）。',
     )
   }
 
+  const hasCreateShards = plannedShards.some((shard) => shard.kind === 'create')
   const needsOrgUnit =
-    (records.length > 0 && (options.mode === 'create' || options.mode === 'upsert')) ||
+    hasCreateShards ||
+    (allRecordRows.length > 0 && options.mode === 'upsert') ||
     dailyToSubmit.length > 0 ||
-    (records.length > 0 && options.useJob !== false)
+    (allRecordRows.length > 0 && options.useJob !== false)
 
   if (needsOrgUnit && (!options.orgUnitId || !Number.isInteger(options.orgUnitId))) {
     throw new YumaoError(ExitCode.Validation, '请提供有效的整数 --org-unit-id。')
   }
 
-  const recordChunks = chunkArray(records, chunkSize)
   const dailyChunks = chunkArray(dailyToSubmit, chunkSize)
-  const expectedRecordTotals = computeRecordControlTotals(records)
+  const expectedRecordTotals = computeRecordControlTotals(allRecordRows)
   const expectedDailyTotals = computeDailyControlTotals(dailyToSubmit)
   const title =
     options.title?.trim() ||
     `${basename(options.filePath)} (${new Date().toISOString().slice(0, 10)})`
+
+  const mixedMetrics =
+    options.mode === 'mixed'
+      ? {
+          update_records_total: updates.length,
+          create_records_total: creates.length,
+          update_shards_total: updateShardsTotal,
+          create_shards_total: createShardsTotal,
+        }
+      : {}
 
   if (options.dryRun) {
     return {
@@ -390,8 +561,9 @@ export async function runOpsBulkImport(
       mode: options.mode,
       org_unit_id: options.orgUnitId,
       chunk_size: chunkSize,
-      records_total: records.length,
-      record_shards_total: recordChunks.length,
+      records_total: allRecordRows.length,
+      record_shards_total: plannedShards.length,
+      ...mixedMetrics,
       daily_snapshots_total: dailyToSubmit.length,
       daily_shards_total: dailyChunks.length,
       expected_record_totals: expectedRecordTotals,
@@ -408,13 +580,16 @@ export async function runOpsBulkImport(
     : null
   if (
     state &&
-    (state.record_shards.length !== recordChunks.length ||
+    (state.record_shards.length !== plannedShards.length ||
       state.daily_shards.length !== dailyChunks.length ||
-      state.mode !== options.mode)
+      state.mode !== options.mode ||
+      state.record_shards.some(
+        (shard, index) => shard.kind !== undefined && shard.kind !== plannedShards[index]?.kind,
+      ))
   ) {
     throw new YumaoError(
       ExitCode.Validation,
-      '断点文件与当前导入文件的分片数量或导入模式不一致，请更换 --resume 文件路径。',
+      '断点文件与当前导入文件的分片数量、分片类型或导入模式不一致，请更换 --resume 文件路径。',
     )
   }
 
@@ -427,15 +602,18 @@ export async function runOpsBulkImport(
       chunk_size: chunkSize,
       title,
       job_create_key:
-        records.length > 0 && options.useJob !== false
+        allRecordRows.length > 0 && options.useJob !== false
           ? `cli-job-create-${randomUUID()}`
           : undefined,
       job_seal_key:
-        records.length > 0 && options.useJob !== false ? `cli-job-seal-${randomUUID()}` : undefined,
-      record_shards: recordChunks.map((chunk, index) => ({
+        allRecordRows.length > 0 && options.useJob !== false
+          ? `cli-job-seal-${randomUUID()}`
+          : undefined,
+      record_shards: plannedShards.map((shard, index) => ({
         index,
-        count: chunk.length,
-        idempotency_key: `cli-rec-${index + 1}-${randomUUID()}`,
+        kind: shard.kind,
+        count: shard.rows.length,
+        idempotency_key: `cli-rec-${shard.kind}-${index + 1}-${randomUUID()}`,
         status: 'pending',
       })),
       daily_shards: dailyChunks.map((chunk, index) => ({
@@ -448,7 +626,7 @@ export async function runOpsBulkImport(
     await saveResumeState(options.resumeFile, state)
   }
 
-  const shouldUseJob = records.length > 0 && options.useJob !== false
+  const shouldUseJob = allRecordRows.length > 0 && options.useJob !== false
   const recordBatches: Array<Record<string, unknown>> = []
   const dailyBatches: Array<Record<string, unknown>> = []
   let importJobSummary: OpsImportSummary['import_job']
@@ -467,7 +645,13 @@ export async function runOpsBulkImport(
     if (shouldUseJob && state.job_id === undefined) {
       options.onProgress?.(`正在创建导入作业「${state.title}」…`)
       const jobAction =
-        options.mode === 'create' ? 'create' : options.mode === 'patch' ? 'update' : 'upsert'
+        options.mode === 'create'
+          ? 'create'
+          : options.mode === 'patch'
+            ? 'update'
+            : options.mode === 'mixed'
+              ? 'mixed'
+              : 'upsert'
       const jobArgs: Record<string, unknown> = {
         org_unit_id: options.orgUnitId,
         action: jobAction,
@@ -489,24 +673,25 @@ export async function runOpsBulkImport(
     }
 
     // 2. 分片提交单场直播记录（轨道 A）
-    for (let i = 0; i < recordChunks.length; i += 1) {
+    for (let i = 0; i < plannedShards.length; i += 1) {
       const shardState = state.record_shards[i]!
+      const shard = plannedShards[i]!
       if (shardState.status === 'done') {
         options.onProgress?.(
-          `[跳过已完成] 记录分片 ${i + 1}/${recordChunks.length}（${shardState.count} 条）`,
+          `[跳过已完成] 记录分片 ${i + 1}/${plannedShards.length}（${shardState.count} 条，action=${shard.kind}）`,
         )
         if (shardState.result) recordBatches.push(shardState.result)
         continue
       }
 
-      const chunk = recordChunks[i]!
+      const chunk = shard.rows
       const shardTotals = computeRecordControlTotals(chunk)
       options.onProgress?.(
-        `正在提交记录分片 ${i + 1}/${recordChunks.length}（${chunk.length} 条，mode=${options.mode}）…`,
+        `正在提交记录分片 ${i + 1}/${plannedShards.length}（${chunk.length} 条，action=${shard.kind}）…`,
       )
 
       let resData: Record<string, unknown>
-      if (options.mode === 'create') {
+      if (shard.kind === 'create') {
         const args: Record<string, unknown> = {
           org_unit_id: options.orgUnitId,
           records: chunk,
@@ -516,7 +701,7 @@ export async function runOpsBulkImport(
         }
         const res = await callWrite('ops_record_submit', args, shardState.idempotency_key)
         resData = res.data
-      } else if (options.mode === 'patch') {
+      } else if (shard.kind === 'patch') {
         const args: Record<string, unknown> = {
           update_mode: 'patch',
           records: chunk,
@@ -617,8 +802,9 @@ export async function runOpsBulkImport(
     mode: options.mode,
     org_unit_id: options.orgUnitId,
     chunk_size: chunkSize,
-    records_total: records.length,
-    record_shards_total: recordChunks.length,
+    records_total: allRecordRows.length,
+    record_shards_total: plannedShards.length,
+    ...mixedMetrics,
     daily_snapshots_total: dailyToSubmit.length,
     daily_shards_total: dailyChunks.length,
     expected_record_totals: expectedRecordTotals,

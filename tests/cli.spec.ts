@@ -1,6 +1,6 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { loginWithClaimCode } from '../src/auth/claim.js'
 import {
   discoverOAuthMetadata,
   generatePkcePair,
+  resolveOpenBrowserCommand,
   startLoopbackCallbackServer,
 } from '../src/auth/oauth.js'
 import { withRefreshLock } from '../src/auth/refresh-lock.js'
@@ -240,6 +241,29 @@ describe('input loader, safety guards, output formatting, and refresh lock', () 
 })
 
 describe('OAuth loopback, claim flow, and full dynamic CLI execution against mock MCP server', () => {
+  it('resolves browser launch commands without cmd.exe shell truncation on Windows', async () => {
+    const oauthUrl =
+      'https://ym.gumoon.cn/oauth/authorize?response_type=code&client_id=https%3A%2F%2Fym.gumoon.cn%2Foauth%2Fyumao-cli.json&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&state=abc123&code_challenge=xyz&code_challenge_method=S256'
+
+    const winCmd = resolveOpenBrowserCommand(oauthUrl, 'win32')
+    expect(winCmd.command).toBe('rundll32.exe')
+    expect(winCmd.args).toEqual(['url.dll,FileProtocolHandler', oauthUrl])
+    expect(winCmd.command.toLowerCase()).not.toBe('cmd')
+
+    expect(resolveOpenBrowserCommand(oauthUrl, 'darwin')).toEqual({
+      command: 'open',
+      args: [oauthUrl],
+    })
+    expect(resolveOpenBrowserCommand(oauthUrl, 'linux')).toEqual({
+      command: 'xdg-open',
+      args: [oauthUrl],
+    })
+
+    // Ensure scripts/install.ps1 stays compatible with `irm ... | iex` (no top-level [CmdletBinding()])
+    const ps1Text = await readFile(new URL('../scripts/install.ps1', import.meta.url), 'utf8')
+    expect(ps1Text).not.toMatch(/^\s*\[CmdletBinding\(/m)
+  })
+
   it('verifies PKCE generation and loopback callback state + iss validation', async () => {
     const pkce = generatePkcePair()
     expect(pkce.verifier.length).toBeGreaterThanOrEqual(43)

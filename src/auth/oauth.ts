@@ -114,17 +114,36 @@ export async function registerDynamicClient(
   return data.client_id
 }
 
+export function resolveOpenBrowserCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[] } {
+  if (platform === 'win32') {
+    // 避免使用 `cmd /c start "" <url>`：cmd.exe 会把 URL 中未转义的 `&` 当作命令分隔符截断 OAuth 参数。
+    // 直接调用 rundll32.exe（shell: false）经由 CreateProcessW 完整传递 URL，不经过 cmd 解析。
+    return {
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', url],
+    }
+  }
+  if (platform === 'darwin') {
+    return { command: 'open', args: [url] }
+  }
+  return { command: 'xdg-open', args: [url] }
+}
+
 export function openBrowser(url: string): boolean {
   try {
-    if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref()
-      return true
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false
     }
-    if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref()
-      return true
-    }
-    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
+    const { command, args } = resolveOpenBrowserCommand(parsed.toString(), process.platform)
+    spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    }).unref()
     return true
   } catch {
     return false

@@ -2,7 +2,7 @@
 name: yumao-cli
 title: 娱猫 CLI 操作引导
 description: 指导 AI Agent 或脚本通过 yumao CLI 按需读取服务端最新业务规则、自省工具参数、自动翻页查询并安全执行大批量文件导入与读写操作。
-version: 0.2.0
+version: 0.3.0
 ---
 
 # 娱猫 CLI（`yumao`）通用调用规范
@@ -20,7 +20,7 @@ version: 0.2.0
    - 需要字段裁剪以节省上下文时使用 `--fields <a,b,c>`；
    - 对分页只读列表接口需一次性拉取全部页面时，使用 `--all-pages`（自动复用单条 MCP 会话合并全页）；
    - 单批小体量复杂参数可写入临时 JSON 文件后使用 `-f <file.json>` 提交；**超过 200 条或需分片归组/断点续传的大批量本地结构化 JSON 文件**，优先在取得员工确认后使用高层命令：
-     - `yumao ops import <file.json> --org-unit-id <id> --mode upsert --include-daily --resume <state.json> --dry-run`（本地预览分片与控制合计）
+     - `yumao ops import <file.json> --org-unit-id <id> --mode <upsert|mixed|patch|create> [--include-daily] --resume <state.json> --dry-run`（本地预览分片与控制合计；其中 `--mode mixed` 支持将 `{ updates, creates }` 或单数组 `records` 中含 `id` 的更新行与无 `id` 的新建行合并归组到同一 `mixed` 导入作业并一键整组审批）
      - 去掉 `--dry-run` 执行正式分片写入（自动复用单条 MCP 会话、自动归组导入作业并封口发送单条聚合通知）。
 5. **幂等、破坏性与退出码纪律**：
    - 写操作默认自动生成 UUID `idempotency_key`；遇网络中断或退出码 `6`（`10004` 处理中）重试时，必须使用 `--idempotency-key <原键>` 沿用原键（`ops import` 使用 `--resume <state.json>` 自动沿用各分片原键）；
